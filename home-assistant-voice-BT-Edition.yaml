@@ -39,7 +39,7 @@ esphome:
   name: home-assistant-voice
   friendly_name: Home Assistant Voice
   name_add_mac_suffix: true
-  min_version: 2026.9.0
+  min_version: 2026.12.0
   on_boot:
     priority: 375
     then:
@@ -64,16 +64,16 @@ esp32:
   framework:
     type: esp-idf
     version: recommended
+    advanced:
+      flash_chip: generic
+      # Moves instructions and read only data from flash into PSRAM on boot.
+      # This allows instructions to execute while a flash operation is in progress without needing to be placed in IRAM.
+      # Considerably speeds up mWW at the cost of using more PSRAM.
+      execute_from_psram: true
     sdkconfig_options:
       CONFIG_ESP32S3_DATA_CACHE_64KB: "y"
       CONFIG_ESP32S3_DATA_CACHE_LINE_64B: "y"
       CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB: "y"
-
-      # Moves instructions and read only data from flash into PSRAM on boot.
-      # Both enabled allows instructions to execute while a flash operation is in progress without needing to be placed in IRAM.
-      # Considerably speeds up mWW at the cost of using more PSRAM.
-      CONFIG_SPIRAM_RODATA: "y"
-      CONFIG_SPIRAM_FETCH_INSTRUCTIONS: "y"
 
       CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST: "y"
       CONFIG_BT_BLE_DYNAMIC_ENV_MEMORY: "y"
@@ -599,6 +599,10 @@ light:
     num_leds: 12
     rgb_order: GRB
     rmt_symbols: 192
+    # Without DMA the RMT peripheral is refilled from an interrupt, and WS2812 is
+    # a bit-timing protocol: under audio load a late refill corrupts the stream
+    # from that point down the chain, so the ring flickers during playback.
+    use_dma: true
     default_transition_length: 0ms
     power_supply: led_power
 
@@ -1654,7 +1658,7 @@ speaker:
 
 sendspin:
   id: sendspin_hub
-  task_stack_in_psram: false
+  task_stack_in_psram: true
 
 audio_file:
   - id: center_button_press_sound
@@ -1703,6 +1707,7 @@ media_source:
     buffer_size: 500000
   - platform: sendspin
     id: sendspin_media_source
+    task_stack_in_psram: true
     codecs: [FLAC, PCM]  # Prefer FLAC for Sendspin
     fixed_delay: 480 microseconds  # The AIC3204 DAC used, as configured, on the VPE delays audio by 480 microseconds
 
@@ -1761,10 +1766,15 @@ voice_kit:
   id: voice_kit_component
   i2c_id: internal_i2c
   reset_pin: GPIO4
+  audio_dac: aic3204_dac
+  # The internal speaker is mono. A speaker on the 3.5 mm output can be stereo.
+  aec_reference_mono: !lambda return !id(jack_plugged).state;
+  # The XMOS chip removes a television or music in the room with its two microphones
+  mic_filter: true
   firmware:
-    url: https://github.com/esphome/voice-kit-xmos-firmware/releases/download/v1.3.1/ffva_v1.3.1_upgrade.bin
-    version: "1.3.1"
-    md5: 964635c5bf125529dab14a2472a15401
+    url: https://github.com/esphome/voice-kit-xmos-firmware/releases/download/v1.5.0/ffva_v1.5.0_upgrade.bin
+    version: "1.5.0"
+    md5: e58f77ddaa489cccc718497b53e76bf7
 
 # Sendspin related components are pinned to specific commits for reproducible builds
 external_components:
@@ -1775,15 +1785,6 @@ external_components:
     components:
       - voice_kit
     refresh: 0s
-  # Wake word audio (esphome/esphome#21885) until an ESPHome release includes it
-  - source:
-      type: git
-      url: https://github.com/esphome/esphome
-      ref: 92723c905c72b39a60a56bfc3f110284f0a72e6c
-    components:
-      - api
-      - micro_wake_word
-      - voice_assistant
 
 audio_dac:
   - platform: aic3204
@@ -1813,6 +1814,8 @@ micro_wake_word:
       id: hey_B_T
   vad:
   on_wake_word_detected:
+    # Hold the microphone filter from the wake word to the end of the command, so that it does not learn the voice of the user
+    - lambda: id(voice_kit_component).set_mic_filter_hold(true);
     # If the wake word is detected when the device is muted (Possible with the software mute switch): Do nothing
     - if:
         condition:
@@ -1862,6 +1865,14 @@ micro_wake_word:
                                   - delay: 300ms
                             - voice_assistant.start:
                                 wake_word: !lambda return wake_word;
+    # A wake word that does not start the voice assistant (it stops a timer or an announcement) gets no end event
+    - delay: 1s
+    - if:
+        condition:
+          not:
+            voice_assistant.is_running:
+        then:
+          - lambda: id(voice_kit_component).set_mic_filter_hold(false);
 
 select:
   - platform: template
@@ -1904,10 +1915,12 @@ voice_assistant:
     - lambda: id(voice_assistant_phase) = ${voice_assist_idle_phase_id};
     - script.execute: control_leds
   on_client_disconnected:
+    - lambda: id(voice_kit_component).set_mic_filter_hold(false);
     - voice_assistant.stop:
     - lambda: id(voice_assistant_phase) = ${voice_assist_not_ready_phase_id};
     - script.execute: control_leds
   on_error:
+    - lambda: id(voice_kit_component).set_mic_filter_hold(false);
     # Only set the error phase if the error code is different than duplicate_wake_up_detected or stt-no-text-recognized
     # These two are ignored for a better user experience
     - if:
@@ -1937,6 +1950,8 @@ voice_assistant:
           - script.execute: control_leds
   # When the voice assistant starts: Play a wake up sound, duck audio.
   on_start:
+    # A start without a wake word (the button, or the next turn of a conversation) also holds the microphone filter
+    - lambda: id(voice_kit_component).set_mic_filter_hold(true);
     - if:
         condition:
           lambda: return !id(va).is_wake_word_audio_active();
@@ -1955,6 +1970,7 @@ voice_assistant:
               decibel_reduction: 20
               duration: 0.0s
   on_wake_word_rejected:
+    - lambda: id(voice_kit_component).set_mic_filter_hold(false);
     - lambda: id(voice_assistant_phase) = ${voice_assist_idle_phase_id};
     - script.execute: control_leds
   on_listening:
@@ -1964,8 +1980,12 @@ voice_assistant:
     - lambda: id(voice_assistant_phase) = ${voice_assist_listening_for_command_phase_id};
     - script.execute: control_leds
   on_stt_vad_end:
+    # The command ended: release the microphone filter
+    - lambda: id(voice_kit_component).set_mic_filter_hold(false);
     - lambda: id(voice_assistant_phase) = ${voice_assist_thinking_phase_id};
     - script.execute: control_leds
+  on_stt_end:
+    - lambda: id(voice_kit_component).set_mic_filter_hold(false);
   on_intent_progress:
     - if:
         condition:
@@ -1988,6 +2008,7 @@ voice_assistant:
           - script.execute: activate_stop_word_once
   # When the voice assistant ends ...
   on_end:
+    - lambda: id(voice_kit_component).set_mic_filter_hold(false);
     - wait_until:
         not:
           voice_assistant.is_running:
